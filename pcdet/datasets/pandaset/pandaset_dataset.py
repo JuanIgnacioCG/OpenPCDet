@@ -10,10 +10,13 @@ try:
 except:
     pass 
 import numpy as np
+import re
 
 from ..dataset import DatasetTemplate
 from ...ops.roiaware_pool3d import roiaware_pool3d_utils
 
+
+import gzip
 import torch
 
 
@@ -368,6 +371,7 @@ class PandasetDataset(DatasetTemplate):
         for seq in self.sequences:
             s = self.dataset[seq]
             s.load_lidar()
+            print('Loading sequence %s' % seq)
             if len(s.lidar.data) > 100:
                 raise ValueError("The implementation for this dataset assumes that each sequence is " +
                                  "no longer than 100 frames. The current sequence has {}".format(len(s.lidar.data)))
@@ -435,12 +439,307 @@ class PandasetDataset(DatasetTemplate):
 
 
     def evaluation(self, det_annos, class_names, **kwargs):
-        self.logger.warning('Evaluation is not implemented for Pandaset as there is no official one. ' +
-                            'Returning an empty evaluation result.')
-        ap_result_str = ''
-        ap_dict = {}
+        if kwargs.get('eval_range', False):
+            gt_annos = []
+            for dt in det_annos:
+                seq = dt.get('sequence')
+                frame = dt.get('frame_idx')
+                info = self._find_info_by_seq_frame(seq, frame)
+                if info is None:
+                    raise ValueError(f"[ERROR] Could not find info for seq={seq}, frame={frame}")
+                gt_annos.append(self._load_gt_anno_from_info(info))
+            return self.eval_by_distance_range(gt_annos, det_annos, class_names)
+        raise NotImplementedError("Standard evaluation not implemented")
+        
+    def _find_info_by_seq_frame(self, seq, frame):
+        self._ensure_info_index()
+        seq, frame = self._normalize_seq_frame(seq, frame)
+        return self._info_index.get((seq, frame), None)
+    
+    def _ensure_info_index(self):
+        """
+        Builds a quick lookup from (sequence, frame_idx) to info dict.
+        Only done once.
+        """
+        if hasattr(self, '_info_index') and self._info_index:
+            return  # Already built
 
-        return ap_result_str, ap_dict
+        self._info_index = {}
+        for info in self.pandaset_infos:
+            seq, frame = self._seq_frame_from_info(info)
+            self._info_index[(seq, frame)] = info
+    
+    def _seq_frame_from_info(self, info):
+        # Prefer parsing from lidar_path: ".../dataset/057/lidar/00.pkl.gz"
+        p = str(info.get('lidar_path', ''))
+        m = re.search(r'/dataset/(\d{3})/lidar/(\d+)\.', p)
+        if m:
+            seq = int(m.group(1))
+            frame = int(m.group(2))
+            return seq, frame
+        # Fallback to stored fields:
+        seq = info.get('sequence')
+        frm = info.get('frame_idx', -1)
+        # normalize common variants
+        seq = int(seq) if isinstance(seq, (str, np.integer)) else int(seq)
+        frm = int(frm)
+        return seq, frm
+
+    def _normalize_seq_frame(self, seq, frame):
+        def sanitize(val):
+            if isinstance(val, torch.Tensor):
+                return int(val.detach().cpu().item())
+            if hasattr(val, 'item'):
+                return int(val.item())
+            if isinstance(val, str):
+                # Handle string like "tensor(45., device='cuda:0')"
+                m = re.match(r'tensor\(([\d.]+)', val)
+                if m:
+                    return int(float(m.group(1)))
+                return int(val)  # fallback if it's just "45"
+            return int(val)
+
+        return sanitize(seq), sanitize(frame)
+    
+    def _load_gt_anno_from_info(self, info):
+        with gzip.open(info['cuboids_path'], 'rb') as f:
+            df = pickle.load(f)
+
+        if not isinstance(df, pd.DataFrame):
+            raise ValueError(f"Expected DataFrame for GT cuboids, got {type(df)}")
+
+        boxes = df[[
+            "position.x", "position.y", "position.z",
+            "dimensions.x", "dimensions.y", "dimensions.z",
+            "yaw"
+        ]].to_numpy()
+
+        annos = {
+            'name': df['label'].to_numpy(),
+            'boxes_lidar': boxes
+        }
+        return annos
+
+    def _load_gt_for_dt(self, dt):
+        frame_idx = dt.get('frame_idx')
+        if frame_idx is None:
+            print("[WARNING] Missing 'frame_idx' in detection annotation")
+            return None
+
+        info = self._info_by_frame_idx.get(frame_idx)
+        if info is None:
+            print(f"[WARNING] No GT info found for frame {frame_idx}")
+            return None
+
+        try:
+            with gzip.open(info['cuboids_path'], 'rb') as f:
+                df = pickle.load(f)
+            if not isinstance(df, pd.DataFrame):
+                raise ValueError("GT data is not a DataFrame")
+
+            return {
+                'name': df['label'].to_numpy(),
+                'boxes_lidar': df[[
+                    "position.x", "position.y", "position.z",
+                    "dimensions.x", "dimensions.y", "dimensions.z", "yaw"
+                ]].to_numpy()
+            }
+
+        except Exception as e:
+            print(f"[ERROR] Failed to load GT for frame {frame_idx}: {e}")
+            return None
+        
+
+    def add_kitti_fields_from_boxes(self, boxes_dict, key='boxes_lidar'):
+        boxes = boxes_dict.get(key)
+        if boxes is not None and len(boxes) > 0:
+            boxes = np.asarray(boxes)
+            boxes_dict['location'] = boxes[:, :3]
+            boxes_dict['dimensions'] = boxes[:, 3:6]
+            boxes_dict['rotation_y'] = boxes[:, 6]
+        else:
+            boxes_dict['location'] = np.zeros((0, 3))
+            boxes_dict['dimensions'] = np.zeros((0, 3))
+            boxes_dict['rotation_y'] = np.zeros((0,))   
+
+    def eval_by_distance_range(self, gt_annos, det_annos, class_names):
+        '''
+        gt = {
+            'name': [...],
+            'boxes_lidar': [...],
+        }
+        dt = {
+            'preds': pd.DataFrame,
+            'name': ...,
+            'frame_idx': ...,
+            'sequence': ...
+        }   
+        '''
+
+        import numpy as np
+        from ..kitti.kitti_object_eval_python.eval import get_official_eval_result
+
+        LABEL_MAP = {
+            'Car': 0,
+            'Pedestrian': 1,
+            # 'Motorcycle': 2, not predicted
+            'Bicycle': 3,
+        }
+        distance_bins = [(0, 20), (20, 40), (40, 60), (60, 80)]
+        iou_thresholds = {'Car': 0.7, 'Pedestrian': 0.5, 'Cyclist': 0.5}
+        results_str = '\nEvaluation by Distance Range (3D AP):\n'
+
+        FIELDS_TO_FILTER_GT = ['name', 'boxes_lidar']
+        FIELDS_TO_FILTER_DT = ['name', 'boxes_lidar', 'score']
+
+        def safe_filter(d, mask, fields_to_filter):
+            filtered = {}
+            for k, v in d.items():
+                try:
+                    if k in fields_to_filter and hasattr(v, '__len__') and len(v) == len(mask):
+                        filtered[k] = np.array(v)[mask]
+                    else:
+                        filtered[k] = v  # Unchanged
+                except Exception as e:
+                    print(f"[WARNING] key {k} could not be filtered: {e}")
+                    filtered[k] = v
+            return filtered
+
+        classes_to_eval = ['Car', 'Pedestrian', 'Motorcycle']
+        for class_name in classes_to_eval:
+            results_str += f'\n========== Class {class_name} ==========\n'
+            for min_d, max_d in distance_bins:
+                gt_filtered, dt_filtered = [], []
+
+                for gt, dt in zip(gt_annos, det_annos):
+                    # print(f"[DEBUG] available keys in GT: {gt.keys()} \n  available keys in DT: {dt.keys()}")
+
+                    # Compute distances
+                    gt_boxes = np.array(gt['boxes_lidar'])
+                    gt_dist = np.linalg.norm(gt_boxes[:, :3], axis=1)
+                    gt_mask = (gt_dist >= min_d) & (gt_dist < max_d)
+
+                    # Flatten DT from DataFrame
+                    preds = dt.get('preds')
+                    if preds is None:
+                        continue  # skip
+
+                    dt_boxes = preds[[
+                        'position.x', 'position.y', 'position.z',
+                        'dimensions.x', 'dimensions.y', 'dimensions.z',
+                        'yaw'
+                    ]].to_numpy()
+                    dt_dist = np.linalg.norm(dt_boxes[:, :3], axis=1)
+                    dt_mask = (dt_dist >= min_d) & (dt_dist < max_d)
+
+                    # Convert preds DataFrame to flat dict for filtering
+                    dt_flat = {
+                        'boxes_lidar': dt_boxes,
+                        'score': preds['score'].to_numpy(),
+                        'name': preds['label'].to_list()
+                    }
+                    dt_flat['name'] = ['Cyclist' if n == 'Bicycle' else n for n in dt_flat['name']]
+
+
+                    # Apply masks safely
+                    gt_copy = safe_filter(gt, gt_mask, FIELDS_TO_FILTER_GT)
+                    dt_copy = safe_filter(dt_flat, dt_mask, FIELDS_TO_FILTER_DT)
+
+                    self.add_kitti_fields_from_boxes(gt_copy)   # inplace operation
+                    self.add_kitti_fields_from_boxes(dt_copy)
+
+                    # Sanity check
+                    if any(key not in dt_copy or key not in gt_copy for key in ['alpha', 'bbox', 'occluded', 'truncated', 'height', 'location']):
+                        print(f"[WARNING] Missing one or more KITTI fields. Filling with dummy values for evaluation compatibility.")
+                        
+                        n_preds = len(dt_copy.get('boxes_lidar', []))
+                        n_gts = len(gt_copy.get('boxes_lidar', []))
+
+                        # Alpha: needed for AOS
+                        dt_copy.setdefault('alpha', np.zeros((n_preds,)))
+                        gt_copy.setdefault('alpha', np.zeros((n_gts,)))
+
+                        # BBox: needed for 2D metrics
+                        dt_copy.setdefault('bbox', np.zeros((n_preds, 4)))
+                        gt_copy.setdefault('bbox', np.zeros((n_gts, 4)))
+
+                        # Occluded: needed for difficulty filtering
+                        dt_copy.setdefault('occluded', np.zeros((n_preds,), dtype=np.int32))
+                        gt_copy.setdefault('occluded', np.zeros((n_gts,), dtype=np.int32))
+
+                        # Truncated: needed for difficulty filtering
+                        dt_copy.setdefault('truncated', np.zeros((n_preds,)))
+                        gt_copy.setdefault('truncated', np.zeros((n_gts,)))
+
+                        # Height: used for difficulty filtering
+                        dt_copy.setdefault('height', np.ones((n_preds,)) * 50.0)
+                        gt_copy.setdefault('height', np.ones((n_gts,)) * 50.0)
+
+                    gt_filtered.append(gt_copy)
+                    dt_filtered.append(dt_copy)
+
+                class_eval_name = 'Cyclist' if class_name == 'Motorcycle' else class_name
+
+                do_debug = True
+                if do_debug:
+                    # 1. Filter GT and DT by class and distance
+                    # 2. Create gt_copy and dt_copy
+
+                    # ✅ 🔍 ADD DEBUG HERE before evaluation
+                    print(f"\n[DEBUG] Evaluating class '{class_name}' in range {min_d}-{max_d}m")
+                    print(f"[DEBUG] GT count: {len(gt_copy)}")
+                    print(f"[DEBUG] DT count: {len(dt_copy)}")
+
+                    if len(dt_copy) > 0:
+                        print(f"[DEBUG] Sample DT fields: location={dt_copy['location'][:2]}, dimensions={dt_copy['dimensions'][:2]}, yaw={dt_copy['rotation_y'][:2]}")
+                        print(f"[DEBUG] Sample DT labels: {dt_copy['name'][:5]}")
+                    if len(gt_copy) > 0:
+                        print(f"[DEBUG] Sample GT fields: location={gt_copy['location'][:2]}, dimensions={gt_copy['dimensions'][:2]}, yaw={gt_copy['rotation_y'][:2]}")
+                        print(f"[DEBUG] Sample GT labels: {gt_copy['name'][:5]}")
+
+                result_str, _ = get_official_eval_result(
+                    gt_annos=gt_filtered,
+                    dt_annos=dt_filtered,
+                    current_classes=[class_eval_name],
+                    # iou_thresh=iou_thresholds[class_name]
+                )
+
+                ap_line = self._parse_eval_result(result_str)
+                results_str += f'{min_d}-{max_d}m\t{ap_line}\n'
+
+        return results_str, {}
+    
+    def _parse_eval_result(self, result_str, metrics=('3d',), use_R40=False):
+        """
+        Parse KITTI evaluation string and extract selected AP values.
+
+        Args:
+            result_str (str): Output string from get_official_eval_result().
+            metrics (tuple): Metrics to extract. Options: '3d', 'bev', 'bbox'.
+            use_R40 (bool): If True, extracts AP_R40 instead of standard AP.
+
+        Returns:
+            dict: {
+                '<metric>': [(easy, moderate, hard), ...]  # one tuple per class/distance bin
+            }
+        """
+        import re
+
+        output = {}
+        for metric in metrics:
+            metric_key = f"{metric}_R40" if use_R40 else metric
+            pattern = rf"^{metric_key}\s+AP:(\d\.\d+),\s+(\d\.\d+),\s+(\d\.\d+)"
+            matches = re.findall(pattern, result_str, re.MULTILINE)
+
+            if not matches:
+                print(f"[WARNING] No matches found for metric: {metric_key}")
+                output[metric_key] = []
+            else:
+                output[metric_key] = [
+                    (float(easy), float(mod), float(hard)) for easy, mod, hard in matches
+                ]
+
+        return output
 
 
 def create_pandaset_infos(dataset_cfg, class_names, data_path, save_path):
@@ -471,18 +770,41 @@ def create_pandaset_infos(dataset_cfg, class_names, data_path, save_path):
 
 if __name__ == '__main__':
     import sys
-    if sys.argv.__len__() > 1 and sys.argv[1] == 'create_pandaset_infos':
-        import yaml
-        from pathlib import Path
-        from easydict import EasyDict
-        dataset_cfg = EasyDict(yaml.safe_load(open(sys.argv[2])))
-        ROOT_DIR = (Path(__file__).resolve().parent / '../../../').resolve()
-        create_pandaset_infos(
-            dataset_cfg=dataset_cfg,
-            class_names=['Car', 'Pedestrian', 'Cyclist'],
-            data_path=ROOT_DIR / 'data' / 'pandaset',
-            save_path=ROOT_DIR / 'data' / 'pandaset'
-        )
+    import yaml
+    from pathlib import Path
+    from easydict import EasyDict
+    ####################################
+    ## USE the script in tools intestead of this one ###
+    ####################################
+
+    # Hardcoded paths (adjust if needed)
+    cfg_file = '/workspace/OpenPCDet/tools/cfgs/dataset_configs/pandaset_dataset.yaml'
+    data_path = '/workspace/Datasets/pandaset'
+    save_path = '/workspace/OpenPCDet/Datasets/pandasetInfos/'
+
+    # Load config and run info generation
+    with open(cfg_file, 'r') as f:
+        dataset_cfg = EasyDict(yaml.sa/fe_load(f))
+
+    create_pandaset_infos(
+        dataset_cfg=dataset_cfg,
+        class_names=['Car', 'Pedestrian', 'Cyclist'],  # consistent with your classes
+        data_path=data_path,
+        save_path=save_path
+    )
+
+    # if sys.argv.__len__() > 1 and sys.argv[1] == 'create_pandaset_infos':
+    #     import yaml
+    #     from pathlib import Path
+    #     from easydict import EasyDict
+    #     dataset_cfg = EasyDict(yaml.safe_load(open(sys.argv[2])))
+    #     ROOT_DIR = (Path(__file__).resolve().parent / '../../../').resolve()
+    #     create_pandaset_infos(
+    #         dataset_cfg=dataset_cfg,
+    #         class_names=['Car', 'Pedestrian', 'Cyclist'],
+    #         data_path=ROOT_DIR / 'data' / 'pandaset',
+    #         save_path=ROOT_DIR / 'data' / 'pandaset'
+    #     )
 
 
 
