@@ -14,6 +14,8 @@ import re
 
 from ..dataset import DatasetTemplate
 from ...ops.roiaware_pool3d import roiaware_pool3d_utils
+from pcdet.ops.iou3d_nms.iou3d_nms_utils import boxes_iou3d_gpu
+
 
 
 import gzip
@@ -450,6 +452,36 @@ class PandasetDataset(DatasetTemplate):
                 gt_annos.append(self._load_gt_anno_from_info(info))
             return self.eval_by_distance_range(gt_annos, det_annos, class_names)
         raise NotImplementedError("Standard evaluation not implemented")
+    
+    def _flatten_dt(self, dt):
+        """
+        Turn a detection dict with a 'preds' DataFrame into flat arrays.
+        Returns dict with keys: name (np.array[str]), boxes_lidar (N,7), score (N,)
+        """
+        preds = dt.get('preds', None)
+        if preds is None or len(preds) == 0:
+            return {
+                'name': np.array([], dtype='<U1'),
+                'boxes_lidar': np.zeros((0, 7), dtype=np.float32),
+                'score': np.zeros((0,), dtype=np.float32),
+                'frame_idx': dt.get('frame_idx'),
+                'sequence': dt.get('sequence'),
+            }
+        req = ['position.x','position.y','position.z',
+            'dimensions.x','dimensions.y','dimensions.z','yaw',
+            'label','score']
+        miss = [c for c in req if c not in preds.columns]
+        if miss:
+            raise KeyError(f"[DT FLATTEN] Missing columns in preds DataFrame: {miss}")
+        boxes = preds[['position.x','position.y','position.z',
+                    'dimensions.x','dimensions.y','dimensions.z','yaw']].to_numpy(dtype=np.float32)
+        return {
+            'name': preds['label'].to_numpy(),
+            'boxes_lidar': boxes,
+            'score': preds['score'].to_numpy(dtype=np.float32),
+            'frame_idx': dt.get('frame_idx'),
+            'sequence': dt.get('sequence'),
+        }
         
     def _find_info_by_seq_frame(self, seq, frame):
         self._ensure_info_index()
@@ -563,151 +595,206 @@ class PandasetDataset(DatasetTemplate):
             boxes_dict['rotation_y'] = np.zeros((0,))   
 
     def eval_by_distance_range(self, gt_annos, det_annos, class_names):
-        '''
-        gt = {
-            'name': [...],
-            'boxes_lidar': [...],
-        }
-        dt = {
-            'preds': pd.DataFrame,
-            'name': ...,
-            'frame_idx': ...,
-            'sequence': ...
-        }   
-        '''
+        """
+        11-point AP (VOC-2007 style) per distance bin using boxes_iou3d_gpu.
+        Distance bins per paper: 0–50, 50–70, 70–100, 100–150, 150–200m.
+        IoU thresholds: Car=0.7, Pedestrian=0.5, Bicycle=0.5.
+        Returns (result_str, result_dict) like OpenPCDet expects.
+        """
+        # Bins & IoU per class (match your class names)
+        distance_bins = [(0,50),(50,70),(70,100),(100,150),(150,200)]
+        iou_thr_map = {'Car':0.7, 'Pedestrian':0.5, 'Bicycle':0.5}
 
-        import numpy as np
-        from ..kitti.kitti_object_eval_python.eval import get_official_eval_result
+        # Sanity
+        if len(gt_annos) != len(det_annos):
+            raise ValueError(f"[EVAL] gt_annos({len(gt_annos)}) != det_annos({len(det_annos)})")
 
-        LABEL_MAP = {
-            'Car': 0,
-            'Pedestrian': 1,
-            # 'Motorcycle': 2, not predicted
-            'Bicycle': 3,
-        }
-        distance_bins = [(0, 20), (20, 40), (40, 60), (60, 80)]
-        iou_thresholds = {'Car': 0.7, 'Pedestrian': 0.5, 'Cyclist': 0.5}
-        results_str = '\nEvaluation by Distance Range (3D AP):\n'
+        # Normalize class names to strings
+        class_names = [str(c) for c in class_names]
+        results = {cls:{} for cls in class_names}
 
-        FIELDS_TO_FILTER_GT = ['name', 'boxes_lidar']
-        FIELDS_TO_FILTER_DT = ['name', 'boxes_lidar', 'score']
+        # Build per-frame GT cache once (already aligned by evaluation())
+        # gt_cache[idx] = {'names': np.array(str), 'boxes': (G,7)}
+        gt_cache = []
+        for gt in gt_annos:
+            gt_cache.append({
+                'names': np.array(gt.get('name', [])),
+                'boxes': np.asarray(gt.get('boxes_lidar', np.zeros((0,7), dtype=np.float32)), dtype=np.float32)
+            })
 
-        def safe_filter(d, mask, fields_to_filter):
-            filtered = {}
-            for k, v in d.items():
-                try:
-                    if k in fields_to_filter and hasattr(v, '__len__') and len(v) == len(mask):
-                        filtered[k] = np.array(v)[mask]
+        # Build per-frame DT flattened once
+        dt_cache = []
+        for dt in det_annos:
+            dt_cache.append(self._flatten_dt(dt))
+
+        def ap_11_from_matches(tp_flags, scores, n_gt):
+            """
+            tp_flags: list/np.array of 0/1 in detection-score descending order
+            scores:   same length as tp_flags
+            n_gt:     number of GTs in the bin (for this class)
+            Returns AP_11, precision curve, recall curve.
+            """
+            tp_flags = np.asarray(tp_flags, dtype=np.int32)
+            scores   = np.asarray(scores, dtype=np.float32)
+
+            if n_gt == 0:
+                return 0.0, np.array([]), np.array([])
+
+            if scores.size == 0:
+                return 0.0, np.array([]), np.array([])
+
+            order = np.argsort(-scores)
+            tp = tp_flags[order]
+            fp = 1 - tp
+            cum_tp = np.cumsum(tp)
+            cum_fp = np.cumsum(fp)
+            precision = cum_tp / np.maximum(cum_tp + cum_fp, 1e-9)
+            recall    = cum_tp / float(n_gt)
+
+            # 11-point interpolated AP
+            ap = 0.0
+            for r in np.linspace(0,1,11):
+                if np.any(recall >= r):
+                    ap += np.max(precision[recall >= r])
+            ap /= 11.0
+            return float(ap), precision, recall
+
+        # Main loop: per class, per distance bin
+        for cls in class_names:
+            iou_thr = iou_thr_map.get(cls, 0.5)
+
+            for (dmin, dmax) in distance_bins:
+                # Accumulators across all frames in this bin
+                all_scores = []
+                all_tpflags = []
+                total_gt_bin = 0
+
+                # Prepare per-frame GT matched flags later as needed (dict of arrays)
+                # We keep them per-frame to prevent double matching.
+                gt_matched_per_frame = {}
+
+                # First pass: count GTs in this class & distance bin
+                for fidx, gt in enumerate(gt_cache):
+                    names = gt['names']
+                    boxes = gt['boxes']
+                    if boxes.size == 0:
+                        continue
+                    cls_mask = (names == cls)
+                    boxes_c = boxes[cls_mask]
+                    if boxes_c.size == 0:
+                        continue
+                    dist = np.linalg.norm(boxes_c[:, :3], axis=1)
+                    rng_mask = (dist >= dmin) & (dist < dmax)
+                    boxes_c = boxes_c[rng_mask]
+                    total_gt_bin += int(boxes_c.shape[0])
+                    if boxes_c.shape[0] > 0:
+                        gt_matched_per_frame[fidx] = np.zeros(boxes_c.shape[0], dtype=bool)
                     else:
-                        filtered[k] = v  # Unchanged
-                except Exception as e:
-                    print(f"[WARNING] key {k} could not be filtered: {e}")
-                    filtered[k] = v
-            return filtered
+                        gt_matched_per_frame[fidx] = np.zeros((0,), dtype=bool)
 
-        classes_to_eval = ['Car', 'Pedestrian', 'Motorcycle']
-        for class_name in classes_to_eval:
-            results_str += f'\n========== Class {class_name} ==========\n'
-            for min_d, max_d in distance_bins:
-                gt_filtered, dt_filtered = [], []
+                # Second pass: gather all detections in the bin, then greedy-match by score
+                # To greedy match over *all* frames consistently, we first collect per-frame DT,
+                # then do a global sort by score and match within each frame.
+                det_list = []  # list of tuples (score, fidx, dt_box)
+                for fidx, (gt, dt) in enumerate(zip(gt_cache, dt_cache)):
+                    dt_names = dt['name']
+                    dt_boxes = dt['boxes_lidar']
+                    dt_scores = dt['score']
 
-                for gt, dt in zip(gt_annos, det_annos):
-                    # print(f"[DEBUG] available keys in GT: {gt.keys()} \n  available keys in DT: {dt.keys()}")
+                    if dt_boxes.shape[0] != len(dt_names):
+                        print(f"[DEBUG][EVAL] name/box mismatch at frame {fidx}: names={len(dt_names)}, boxes={dt_boxes.shape}")
+                        # keep going; we'll index safely
 
-                    # Compute distances
-                    gt_boxes = np.array(gt['boxes_lidar'])
-                    gt_dist = np.linalg.norm(gt_boxes[:, :3], axis=1)
-                    gt_mask = (gt_dist >= min_d) & (gt_dist < max_d)
+                    # Filter DT by class
+                    cls_mask = (dt_names == cls)
+                    dt_boxes = dt_boxes[cls_mask]
+                    dt_scores = dt_scores[cls_mask]
 
-                    # Flatten DT from DataFrame
-                    preds = dt.get('preds')
-                    if preds is None:
-                        continue  # skip
+                    if dt_boxes.size == 0:
+                        continue
 
-                    dt_boxes = preds[[
-                        'position.x', 'position.y', 'position.z',
-                        'dimensions.x', 'dimensions.y', 'dimensions.z',
-                        'yaw'
-                    ]].to_numpy()
-                    dt_dist = np.linalg.norm(dt_boxes[:, :3], axis=1)
-                    dt_mask = (dt_dist >= min_d) & (dt_dist < max_d)
+                    # Distance filter
+                    dist = np.linalg.norm(dt_boxes[:, :3], axis=1)
+                    rng_mask = (dist >= dmin) & (dist < dmax)
+                    dt_boxes = dt_boxes[rng_mask]
+                    dt_scores = dt_scores[rng_mask]
 
-                    # Convert preds DataFrame to flat dict for filtering
-                    dt_flat = {
-                        'boxes_lidar': dt_boxes,
-                        'score': preds['score'].to_numpy(),
-                        'name': preds['label'].to_list()
-                    }
-                    dt_flat['name'] = ['Cyclist' if n == 'Bicycle' else n for n in dt_flat['name']]
+                    for b, s in zip(dt_boxes, dt_scores):
+                        det_list.append((float(s), fidx, b.astype(np.float32)))
 
+                # Sort detections globally by descending score
+                det_list.sort(key=lambda t: -t[0])
 
-                    # Apply masks safely
-                    gt_copy = safe_filter(gt, gt_mask, FIELDS_TO_FILTER_GT)
-                    dt_copy = safe_filter(dt_flat, dt_mask, FIELDS_TO_FILTER_DT)
+                # For each detection, compute IoU vs GTs in same frame & bin and assign TP/FP
+                # We need the GT boxes for that frame filtered by class and distance bin again.
+                per_frame_gt_boxes = {}
 
-                    self.add_kitti_fields_from_boxes(gt_copy)   # inplace operation
-                    self.add_kitti_fields_from_boxes(dt_copy)
+                def get_frame_gt_boxes(fidx):
+                    if fidx in per_frame_gt_boxes:
+                        return per_frame_gt_boxes[fidx]
+                    # Build filtered GT boxes for this (frame, class, bin)
+                    names = gt_cache[fidx]['names']
+                    boxes = gt_cache[fidx]['boxes']
+                    cls_mask = (names == cls)
+                    boxes_c = boxes[cls_mask]
+                    if boxes_c.size > 0:
+                        dist = np.linalg.norm(boxes_c[:, :3], axis=1)
+                        rng_mask = (dist >= dmin) & (dist < dmax)
+                        boxes_c = boxes_c[rng_mask]
+                    else:
+                        boxes_c = np.zeros((0,7), dtype=np.float32)
+                    per_frame_gt_boxes[fidx] = boxes_c.astype(np.float32)
+                    return per_frame_gt_boxes[fidx]
 
-                    # Sanity check
-                    if any(key not in dt_copy or key not in gt_copy for key in ['alpha', 'bbox', 'occluded', 'truncated', 'height', 'location']):
-                        print(f"[WARNING] Missing one or more KITTI fields. Filling with dummy values for evaluation compatibility.")
-                        
-                        n_preds = len(dt_copy.get('boxes_lidar', []))
-                        n_gts = len(gt_copy.get('boxes_lidar', []))
+                for score, fidx, dt_box in det_list:
+                    gt_boxes_f = get_frame_gt_boxes(fidx)
+                    matched_flags = gt_matched_per_frame.get(fidx, np.zeros((0,), dtype=bool))
 
-                        # Alpha: needed for AOS
-                        dt_copy.setdefault('alpha', np.zeros((n_preds,)))
-                        gt_copy.setdefault('alpha', np.zeros((n_gts,)))
+                    if gt_boxes_f.shape[0] == 0:
+                        # no GT in this frame & bin -> FP
+                        all_scores.append(score)
+                        all_tpflags.append(0)
+                        continue
 
-                        # BBox: needed for 2D metrics
-                        dt_copy.setdefault('bbox', np.zeros((n_preds, 4)))
-                        gt_copy.setdefault('bbox', np.zeros((n_gts, 4)))
+                    # Compute IoUs to all GTs in this frame & bin
+                    dt_t = torch.from_numpy(dt_box.reshape(1,7)).float().cuda()
+                    gt_t = torch.from_numpy(gt_boxes_f).float().cuda()
+                    ious = boxes_iou3d_gpu(dt_t, gt_t).cpu().numpy().reshape(-1)
 
-                        # Occluded: needed for difficulty filtering
-                        dt_copy.setdefault('occluded', np.zeros((n_preds,), dtype=np.int32))
-                        gt_copy.setdefault('occluded', np.zeros((n_gts,), dtype=np.int32))
+                    # find best gt
+                    max_idx = int(ious.argmax()) if ious.size > 0 else -1
+                    max_iou = float(ious[max_idx]) if ious.size > 0 else 0.0
 
-                        # Truncated: needed for difficulty filtering
-                        dt_copy.setdefault('truncated', np.zeros((n_preds,)))
-                        gt_copy.setdefault('truncated', np.zeros((n_gts,)))
+                    if (max_iou >= iou_thr) and (not matched_flags[max_idx]):
+                        all_scores.append(score)
+                        all_tpflags.append(1)
+                        matched_flags[max_idx] = True
+                    else:
+                        all_scores.append(score)
+                        all_tpflags.append(0)
+                    gt_matched_per_frame[fidx] = matched_flags  # write back
 
-                        # Height: used for difficulty filtering
-                        dt_copy.setdefault('height', np.ones((n_preds,)) * 50.0)
-                        gt_copy.setdefault('height', np.ones((n_gts,)) * 50.0)
+                # Compute 11-point AP for this class & bin
+                ap11, prec, rec = ap_11_from_matches(all_tpflags, all_scores, total_gt_bin)
+                results[cls][f"{dmin}-{dmax}m"] = {
+                    'AP11': ap11,
+                    'nGT': int(total_gt_bin),
+                    'nDT': int(len(all_tpflags))
+                }
 
-                    gt_filtered.append(gt_copy)
-                    dt_filtered.append(dt_copy)
-
-                class_eval_name = 'Cyclist' if class_name == 'Motorcycle' else class_name
-
-                do_debug = True
-                if do_debug:
-                    # 1. Filter GT and DT by class and distance
-                    # 2. Create gt_copy and dt_copy
-
-                    # ✅ 🔍 ADD DEBUG HERE before evaluation
-                    print(f"\n[DEBUG] Evaluating class '{class_name}' in range {min_d}-{max_d}m")
-                    print(f"[DEBUG] GT count: {len(gt_copy)}")
-                    print(f"[DEBUG] DT count: {len(dt_copy)}")
-
-                    if len(dt_copy) > 0:
-                        print(f"[DEBUG] Sample DT fields: location={dt_copy['location'][:2]}, dimensions={dt_copy['dimensions'][:2]}, yaw={dt_copy['rotation_y'][:2]}")
-                        print(f"[DEBUG] Sample DT labels: {dt_copy['name'][:5]}")
-                    if len(gt_copy) > 0:
-                        print(f"[DEBUG] Sample GT fields: location={gt_copy['location'][:2]}, dimensions={gt_copy['dimensions'][:2]}, yaw={gt_copy['rotation_y'][:2]}")
-                        print(f"[DEBUG] Sample GT labels: {gt_copy['name'][:5]}")
-
-                result_str, _ = get_official_eval_result(
-                    gt_annos=gt_filtered,
-                    dt_annos=dt_filtered,
-                    current_classes=[class_eval_name],
-                    # iou_thresh=iou_thresholds[class_name]
-                )
-
-                ap_line = self._parse_eval_result(result_str)
-                results_str += f'{min_d}-{max_d}m\t{ap_line}\n'
-
-        return results_str, {}
+        # Pretty print (matches your logger style) with aligned columns
+        label_w = max(len(f"{a}-{b}m") for a, b in distance_bins)  # e.g., 9 for "150-200m"
+        lines = ["\nEvaluation by Distance Range (11-point AP):"]
+        for cls in class_names:
+            lines.append(f"\n========== Class {cls} ==========")
+            for (dmin, dmax) in distance_bins:
+                key = f"{dmin}-{dmax}m"
+                r = results[cls].get(key, {'AP11': 0.0, 'nGT': 0, 'nDT': 0})
+                # Align label left, and pad GT/DT to width 4 for neat columns
+                lines.append(f"{key:<{label_w}}  AP11={r['AP11']:.3f}  GT={r['nGT']:<4} DT={r['nDT']:<4}")
+        result_str = "\n".join(lines)
+        return result_str, results
+    
     
     def _parse_eval_result(self, result_str, metrics=('3d',), use_R40=False):
         """
