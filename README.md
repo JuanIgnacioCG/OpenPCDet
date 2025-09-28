@@ -1,15 +1,10 @@
 <img src="docs/open_mmlab.png" align="right" width="30%">
 
-<img src="docs/open_mmlab.png" align="right" width="30%">
 OpenPCDet – PandaSet + API (Docker fork)
 
-This repository is a fork of xfbs/docker-openpcdet
-, which itself packages the original OpenPCDet
- with Docker.
-Our fork adds PandaSet training & evaluation, a REST inference API, TensorBoard logging improvements, and several developer-quality-of-life updates.
+This repository is a fork of xfbs/docker-openpcdet, which itself packages the original OpenPCDet with Docker. This fork adds PandaSet training & evaluation, a REST inference API, TensorBoard logging improvements, and several developer-quality-of-life updates.
 
-If you’re looking for the original upstream docs, see 📝 Upstream README
-.
+If you’re looking for the original upstream docs, see 📝 Upstream README.
 
 What’s in this fork?
 
