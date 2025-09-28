@@ -2,7 +2,7 @@ DATASET: 'PandasetDataset'
 DATA_PATH: '../Datasets/pandaset/'  #'../data/pandaset'
 
 #POINT_CLOUD_RANGE: [-70, -40, -3, 70, 40, 1] # xmin, ymin, zmin, xmax, ymax, zmax
-POINT_CLOUD_RANGE: [-72, -72, -3, 72, 72, 3] # xmin, ymin, zmin, xmax, ymax, zmax
+POINT_CLOUD_RANGE: [-72, -51.2, -3, 72, 51.2, 3] # xmin, ymin, zmin, xmax, ymax, zmax
 
 DATA_SPLIT: {
     'train': train,
@@ -103,7 +103,7 @@ DATA_PROCESSOR:
       }
 
     - NAME: transform_points_to_voxels
-      VOXEL_SIZE: [0.15, 0.15, 6]
+      VOXEL_SIZE: [0.10, 0.10, 6]
       MAX_POINTS_PER_VOXEL: 20
       MAX_NUMBER_OF_VOXELS: {
         'train':  80000,
