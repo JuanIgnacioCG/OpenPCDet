@@ -1,7 +1,8 @@
 DATASET: 'PandasetDataset'
-DATA_PATH: '../data/pandaset'
+DATA_PATH: '../Datasets/pandaset/'  #'../data/pandaset'
 
-POINT_CLOUD_RANGE: [-70, -40, -3, 70, 40, 1] # xmin, ymin, zmin, xmax, ymax, zmax
+#POINT_CLOUD_RANGE: [-70, -40, -3, 70, 40, 1] # xmin, ymin, zmin, xmax, ymax, zmax
+POINT_CLOUD_RANGE: [-72, -51.2, -3, 72, 51.2, 3] # xmin, ymin, zmin, xmax, ymax, zmax
 
 DATA_SPLIT: {
     'train': train,
@@ -26,8 +27,8 @@ LIDAR_DEVICE: 0
 
 
 INFO_PATH: {
-    'train': [pandaset_infos_train.pkl],
-    'test': [pandaset_infos_val.pkl],
+    'train': [infos/pandaset_infos_train.pkl],
+    'test': [infos/pandaset_infos_val.pkl],
 }
 
 TRAINING_CATEGORIES: {
@@ -56,16 +57,16 @@ FOV_POINTS_ONLY: False
 
 
 DATA_AUGMENTOR:
-    DISABLE_AUG_LIST: ['placeholder']
+    DISABLE_AUG_LIST: ['gt_sampling']
     AUG_CONFIG_LIST:
 # gt sampling not working at the moment
         - NAME: gt_sampling
           USE_ROAD_PLANE: False
           DB_INFO_PATH:
-              - pandaset_dbinfos_train.pkl
+              - pandaset_saved/pandaset_dbinfos_train.pkl
           PREPARE: {
              filter_by_min_points: ['Car:5', 'Pedestrian:5', 'Bicycle:5'],
-             filter_by_difficulty: [-1],
+#             filter_by_difficulty: [-1],
           }
 
           SAMPLE_GROUPS: ['Car:20','Pedestrian:15', 'Bicycle:15']
@@ -102,9 +103,9 @@ DATA_PROCESSOR:
       }
 
     - NAME: transform_points_to_voxels
-      VOXEL_SIZE: [0.05, 0.05, 0.1]
-      MAX_POINTS_PER_VOXEL: 5
+      VOXEL_SIZE: [0.10, 0.10, 6]
+      MAX_POINTS_PER_VOXEL: 20
       MAX_NUMBER_OF_VOXELS: {
-        'train': 16000,
-        'test': 40000
+        'train':  80000,
+        'test':   100000 
       }

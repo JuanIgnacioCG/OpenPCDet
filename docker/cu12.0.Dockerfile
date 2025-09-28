@@ -23,8 +23,8 @@ RUN pip3 install ipython
 RUN pip3 install torch==2.1.0 torchvision==0.16.0 torchaudio==2.1.0 --index-url https://download.pytorch.org/whl/cu121
 
 # Copy local OpenPCDet repo into the image
-COPY OpenPCDet /OpenPCDet
-WORKDIR /OpenPCDet
+# COPY OpenPCDet /OpenPCDet
+# WORKDIR /OpenPCDet    use local repo instead of copying and remember to mount pandaset devkit repo and install it.
 
 # Install OpenPCDet requirements
 RUN pip3 install -r requirements.txt

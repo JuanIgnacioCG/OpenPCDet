@@ -10,10 +10,15 @@ try:
 except:
     pass 
 import numpy as np
+import re
 
 from ..dataset import DatasetTemplate
 from ...ops.roiaware_pool3d import roiaware_pool3d_utils
+from pcdet.ops.iou3d_nms.iou3d_nms_utils import boxes_iou3d_gpu
 
+
+
+import gzip
 import torch
 
 
@@ -368,6 +373,7 @@ class PandasetDataset(DatasetTemplate):
         for seq in self.sequences:
             s = self.dataset[seq]
             s.load_lidar()
+            print('Loading sequence %s' % seq)
             if len(s.lidar.data) > 100:
                 raise ValueError("The implementation for this dataset assumes that each sequence is " +
                                  "no longer than 100 frames. The current sequence has {}".format(len(s.lidar.data)))
@@ -435,12 +441,392 @@ class PandasetDataset(DatasetTemplate):
 
 
     def evaluation(self, det_annos, class_names, **kwargs):
-        self.logger.warning('Evaluation is not implemented for Pandaset as there is no official one. ' +
-                            'Returning an empty evaluation result.')
-        ap_result_str = ''
-        ap_dict = {}
+        if kwargs.get('eval_range', False):
+            gt_annos = []
+            for dt in det_annos:
+                seq = dt.get('sequence')
+                frame = dt.get('frame_idx')
+                info = self._find_info_by_seq_frame(seq, frame)
+                if info is None:
+                    raise ValueError(f"[ERROR] Could not find info for seq={seq}, frame={frame}")
+                gt_annos.append(self._load_gt_anno_from_info(info))
+            return self.eval_by_distance_range(gt_annos, det_annos, class_names)
+        raise NotImplementedError("Standard evaluation not implemented")
+    
+    def _flatten_dt(self, dt):
+        """
+        Turn a detection dict with a 'preds' DataFrame into flat arrays.
+        Returns dict with keys: name (np.array[str]), boxes_lidar (N,7), score (N,)
+        """
+        preds = dt.get('preds', None)
+        if preds is None or len(preds) == 0:
+            return {
+                'name': np.array([], dtype='<U1'),
+                'boxes_lidar': np.zeros((0, 7), dtype=np.float32),
+                'score': np.zeros((0,), dtype=np.float32),
+                'frame_idx': dt.get('frame_idx'),
+                'sequence': dt.get('sequence'),
+            }
+        req = ['position.x','position.y','position.z',
+            'dimensions.x','dimensions.y','dimensions.z','yaw',
+            'label','score']
+        miss = [c for c in req if c not in preds.columns]
+        if miss:
+            raise KeyError(f"[DT FLATTEN] Missing columns in preds DataFrame: {miss}")
+        boxes = preds[['position.x','position.y','position.z',
+                    'dimensions.x','dimensions.y','dimensions.z','yaw']].to_numpy(dtype=np.float32)
+        return {
+            'name': preds['label'].to_numpy(),
+            'boxes_lidar': boxes,
+            'score': preds['score'].to_numpy(dtype=np.float32),
+            'frame_idx': dt.get('frame_idx'),
+            'sequence': dt.get('sequence'),
+        }
+        
+    def _find_info_by_seq_frame(self, seq, frame):
+        self._ensure_info_index()
+        seq, frame = self._normalize_seq_frame(seq, frame)
+        return self._info_index.get((seq, frame), None)
+    
+    def _ensure_info_index(self):
+        """
+        Builds a quick lookup from (sequence, frame_idx) to info dict.
+        Only done once.
+        """
+        if hasattr(self, '_info_index') and self._info_index:
+            return  # Already built
 
-        return ap_result_str, ap_dict
+        self._info_index = {}
+        for info in self.pandaset_infos:
+            seq, frame = self._seq_frame_from_info(info)
+            self._info_index[(seq, frame)] = info
+    
+    def _seq_frame_from_info(self, info):
+        # Prefer parsing from lidar_path: ".../dataset/057/lidar/00.pkl.gz"
+        p = str(info.get('lidar_path', ''))
+        m = re.search(r'/dataset/(\d{3})/lidar/(\d+)\.', p)
+        if m:
+            seq = int(m.group(1))
+            frame = int(m.group(2))
+            return seq, frame
+        # Fallback to stored fields:
+        seq = info.get('sequence')
+        frm = info.get('frame_idx', -1)
+        # normalize common variants
+        seq = int(seq) if isinstance(seq, (str, np.integer)) else int(seq)
+        frm = int(frm)
+        return seq, frm
+
+    def _normalize_seq_frame(self, seq, frame):
+        def sanitize(val):
+            if isinstance(val, torch.Tensor):
+                return int(val.detach().cpu().item())
+            if hasattr(val, 'item'):
+                return int(val.item())
+            if isinstance(val, str):
+                # Handle string like "tensor(45., device='cuda:0')"
+                m = re.match(r'tensor\(([\d.]+)', val)
+                if m:
+                    return int(float(m.group(1)))
+                return int(val)  # fallback if it's just "45"
+            return int(val)
+
+        return sanitize(seq), sanitize(frame)
+    
+    def _load_gt_anno_from_info(self, info):
+        with gzip.open(info['cuboids_path'], 'rb') as f:
+            df = pickle.load(f)
+
+        if not isinstance(df, pd.DataFrame):
+            raise ValueError(f"Expected DataFrame for GT cuboids, got {type(df)}")
+
+        boxes = df[[
+            "position.x", "position.y", "position.z",
+            "dimensions.x", "dimensions.y", "dimensions.z",
+            "yaw"
+        ]].to_numpy()
+
+        annos = {
+            'name': df['label'].to_numpy(),
+            'boxes_lidar': boxes
+        }
+        return annos
+
+    def _load_gt_for_dt(self, dt):
+        frame_idx = dt.get('frame_idx')
+        if frame_idx is None:
+            print("[WARNING] Missing 'frame_idx' in detection annotation")
+            return None
+
+        info = self._info_by_frame_idx.get(frame_idx)
+        if info is None:
+            print(f"[WARNING] No GT info found for frame {frame_idx}")
+            return None
+
+        try:
+            with gzip.open(info['cuboids_path'], 'rb') as f:
+                df = pickle.load(f)
+            if not isinstance(df, pd.DataFrame):
+                raise ValueError("GT data is not a DataFrame")
+
+            return {
+                'name': df['label'].to_numpy(),
+                'boxes_lidar': df[[
+                    "position.x", "position.y", "position.z",
+                    "dimensions.x", "dimensions.y", "dimensions.z", "yaw"
+                ]].to_numpy()
+            }
+
+        except Exception as e:
+            print(f"[ERROR] Failed to load GT for frame {frame_idx}: {e}")
+            return None
+        
+
+    def add_kitti_fields_from_boxes(self, boxes_dict, key='boxes_lidar'):
+        boxes = boxes_dict.get(key)
+        if boxes is not None and len(boxes) > 0:
+            boxes = np.asarray(boxes)
+            boxes_dict['location'] = boxes[:, :3]
+            boxes_dict['dimensions'] = boxes[:, 3:6]
+            boxes_dict['rotation_y'] = boxes[:, 6]
+        else:
+            boxes_dict['location'] = np.zeros((0, 3))
+            boxes_dict['dimensions'] = np.zeros((0, 3))
+            boxes_dict['rotation_y'] = np.zeros((0,))   
+
+    def eval_by_distance_range(self, gt_annos, det_annos, class_names):
+        """
+        11-point AP (VOC-2007 style) per distance bin using boxes_iou3d_gpu.
+        Distance bins per paper: 0–50, 50–70, 70–100, 100–150, 150–200m.
+        IoU thresholds: Car=0.7, Pedestrian=0.5, Bicycle=0.5.
+        Returns (result_str, result_dict) like OpenPCDet expects.
+        """
+        # Bins & IoU per class (match your class names)
+        distance_bins = [(0,50),(50,70),(70,100),(100,150),(150,200)]
+        iou_thr_map = {'Car':0.7, 'Pedestrian':0.5, 'Bicycle':0.5}
+
+        # Sanity
+        if len(gt_annos) != len(det_annos):
+            raise ValueError(f"[EVAL] gt_annos({len(gt_annos)}) != det_annos({len(det_annos)})")
+
+        # Normalize class names to strings
+        class_names = [str(c) for c in class_names]
+        results = {cls:{} for cls in class_names}
+
+        # Build per-frame GT cache once (already aligned by evaluation())
+        # gt_cache[idx] = {'names': np.array(str), 'boxes': (G,7)}
+        gt_cache = []
+        for gt in gt_annos:
+            gt_cache.append({
+                'names': np.array(gt.get('name', [])),
+                'boxes': np.asarray(gt.get('boxes_lidar', np.zeros((0,7), dtype=np.float32)), dtype=np.float32)
+            })
+
+        # Build per-frame DT flattened once
+        dt_cache = []
+        for dt in det_annos:
+            dt_cache.append(self._flatten_dt(dt))
+
+        def ap_11_from_matches(tp_flags, scores, n_gt):
+            """
+            tp_flags: list/np.array of 0/1 in detection-score descending order
+            scores:   same length as tp_flags
+            n_gt:     number of GTs in the bin (for this class)
+            Returns AP_11, precision curve, recall curve.
+            """
+            tp_flags = np.asarray(tp_flags, dtype=np.int32)
+            scores   = np.asarray(scores, dtype=np.float32)
+
+            if n_gt == 0:
+                return 0.0, np.array([]), np.array([])
+
+            if scores.size == 0:
+                return 0.0, np.array([]), np.array([])
+
+            order = np.argsort(-scores)
+            tp = tp_flags[order]
+            fp = 1 - tp
+            cum_tp = np.cumsum(tp)
+            cum_fp = np.cumsum(fp)
+            precision = cum_tp / np.maximum(cum_tp + cum_fp, 1e-9)
+            recall    = cum_tp / float(n_gt)
+
+            # 11-point interpolated AP
+            ap = 0.0
+            for r in np.linspace(0,1,11):
+                if np.any(recall >= r):
+                    ap += np.max(precision[recall >= r])
+            ap /= 11.0
+            return float(ap), precision, recall
+
+        # Main loop: per class, per distance bin
+        for cls in class_names:
+            iou_thr = iou_thr_map.get(cls, 0.5)
+
+            for (dmin, dmax) in distance_bins:
+                # Accumulators across all frames in this bin
+                all_scores = []
+                all_tpflags = []
+                total_gt_bin = 0
+
+                # Prepare per-frame GT matched flags later as needed (dict of arrays)
+                # We keep them per-frame to prevent double matching.
+                gt_matched_per_frame = {}
+
+                # First pass: count GTs in this class & distance bin
+                for fidx, gt in enumerate(gt_cache):
+                    names = gt['names']
+                    boxes = gt['boxes']
+                    if boxes.size == 0:
+                        continue
+                    cls_mask = (names == cls)
+                    boxes_c = boxes[cls_mask]
+                    if boxes_c.size == 0:
+                        continue
+                    dist = np.linalg.norm(boxes_c[:, :3], axis=1)
+                    rng_mask = (dist >= dmin) & (dist < dmax)
+                    boxes_c = boxes_c[rng_mask]
+                    total_gt_bin += int(boxes_c.shape[0])
+                    if boxes_c.shape[0] > 0:
+                        gt_matched_per_frame[fidx] = np.zeros(boxes_c.shape[0], dtype=bool)
+                    else:
+                        gt_matched_per_frame[fidx] = np.zeros((0,), dtype=bool)
+
+                # Second pass: gather all detections in the bin, then greedy-match by score
+                # To greedy match over *all* frames consistently, we first collect per-frame DT,
+                # then do a global sort by score and match within each frame.
+                det_list = []  # list of tuples (score, fidx, dt_box)
+                for fidx, (gt, dt) in enumerate(zip(gt_cache, dt_cache)):
+                    dt_names = dt['name']
+                    dt_boxes = dt['boxes_lidar']
+                    dt_scores = dt['score']
+
+                    if dt_boxes.shape[0] != len(dt_names):
+                        print(f"[DEBUG][EVAL] name/box mismatch at frame {fidx}: names={len(dt_names)}, boxes={dt_boxes.shape}")
+                        # keep going; we'll index safely
+
+                    # Filter DT by class
+                    cls_mask = (dt_names == cls)
+                    dt_boxes = dt_boxes[cls_mask]
+                    dt_scores = dt_scores[cls_mask]
+
+                    if dt_boxes.size == 0:
+                        continue
+
+                    # Distance filter
+                    dist = np.linalg.norm(dt_boxes[:, :3], axis=1)
+                    rng_mask = (dist >= dmin) & (dist < dmax)
+                    dt_boxes = dt_boxes[rng_mask]
+                    dt_scores = dt_scores[rng_mask]
+
+                    for b, s in zip(dt_boxes, dt_scores):
+                        det_list.append((float(s), fidx, b.astype(np.float32)))
+
+                # Sort detections globally by descending score
+                det_list.sort(key=lambda t: -t[0])
+
+                # For each detection, compute IoU vs GTs in same frame & bin and assign TP/FP
+                # We need the GT boxes for that frame filtered by class and distance bin again.
+                per_frame_gt_boxes = {}
+
+                def get_frame_gt_boxes(fidx):
+                    if fidx in per_frame_gt_boxes:
+                        return per_frame_gt_boxes[fidx]
+                    # Build filtered GT boxes for this (frame, class, bin)
+                    names = gt_cache[fidx]['names']
+                    boxes = gt_cache[fidx]['boxes']
+                    cls_mask = (names == cls)
+                    boxes_c = boxes[cls_mask]
+                    if boxes_c.size > 0:
+                        dist = np.linalg.norm(boxes_c[:, :3], axis=1)
+                        rng_mask = (dist >= dmin) & (dist < dmax)
+                        boxes_c = boxes_c[rng_mask]
+                    else:
+                        boxes_c = np.zeros((0,7), dtype=np.float32)
+                    per_frame_gt_boxes[fidx] = boxes_c.astype(np.float32)
+                    return per_frame_gt_boxes[fidx]
+
+                for score, fidx, dt_box in det_list:
+                    gt_boxes_f = get_frame_gt_boxes(fidx)
+                    matched_flags = gt_matched_per_frame.get(fidx, np.zeros((0,), dtype=bool))
+
+                    if gt_boxes_f.shape[0] == 0:
+                        # no GT in this frame & bin -> FP
+                        all_scores.append(score)
+                        all_tpflags.append(0)
+                        continue
+
+                    # Compute IoUs to all GTs in this frame & bin
+                    dt_t = torch.from_numpy(dt_box.reshape(1,7)).float().cuda()
+                    gt_t = torch.from_numpy(gt_boxes_f).float().cuda()
+                    ious = boxes_iou3d_gpu(dt_t, gt_t).cpu().numpy().reshape(-1)
+
+                    # find best gt
+                    max_idx = int(ious.argmax()) if ious.size > 0 else -1
+                    max_iou = float(ious[max_idx]) if ious.size > 0 else 0.0
+
+                    if (max_iou >= iou_thr) and (not matched_flags[max_idx]):
+                        all_scores.append(score)
+                        all_tpflags.append(1)
+                        matched_flags[max_idx] = True
+                    else:
+                        all_scores.append(score)
+                        all_tpflags.append(0)
+                    gt_matched_per_frame[fidx] = matched_flags  # write back
+
+                # Compute 11-point AP for this class & bin
+                ap11, prec, rec = ap_11_from_matches(all_tpflags, all_scores, total_gt_bin)
+                results[cls][f"{dmin}-{dmax}m"] = {
+                    'AP11': ap11,
+                    'nGT': int(total_gt_bin),
+                    'nDT': int(len(all_tpflags))
+                }
+
+        # Pretty print (matches your logger style) with aligned columns
+        label_w = max(len(f"{a}-{b}m") for a, b in distance_bins)  # e.g., 9 for "150-200m"
+        lines = ["\nEvaluation by Distance Range (11-point AP):"]
+        for cls in class_names:
+            lines.append(f"\n========== Class {cls} ==========")
+            for (dmin, dmax) in distance_bins:
+                key = f"{dmin}-{dmax}m"
+                r = results[cls].get(key, {'AP11': 0.0, 'nGT': 0, 'nDT': 0})
+                # Align label left, and pad GT/DT to width 4 for neat columns
+                lines.append(f"{key:<{label_w}}  AP11={r['AP11']:.3f}  GT={r['nGT']:<4} DT={r['nDT']:<4}")
+        result_str = "\n".join(lines)
+        return result_str, results
+    
+    
+    def _parse_eval_result(self, result_str, metrics=('3d',), use_R40=False):
+        """
+        Parse KITTI evaluation string and extract selected AP values.
+
+        Args:
+            result_str (str): Output string from get_official_eval_result().
+            metrics (tuple): Metrics to extract. Options: '3d', 'bev', 'bbox'.
+            use_R40 (bool): If True, extracts AP_R40 instead of standard AP.
+
+        Returns:
+            dict: {
+                '<metric>': [(easy, moderate, hard), ...]  # one tuple per class/distance bin
+            }
+        """
+        import re
+
+        output = {}
+        for metric in metrics:
+            metric_key = f"{metric}_R40" if use_R40 else metric
+            pattern = rf"^{metric_key}\s+AP:(\d\.\d+),\s+(\d\.\d+),\s+(\d\.\d+)"
+            matches = re.findall(pattern, result_str, re.MULTILINE)
+
+            if not matches:
+                print(f"[WARNING] No matches found for metric: {metric_key}")
+                output[metric_key] = []
+            else:
+                output[metric_key] = [
+                    (float(easy), float(mod), float(hard)) for easy, mod, hard in matches
+                ]
+
+        return output
 
 
 def create_pandaset_infos(dataset_cfg, class_names, data_path, save_path):
@@ -471,18 +857,41 @@ def create_pandaset_infos(dataset_cfg, class_names, data_path, save_path):
 
 if __name__ == '__main__':
     import sys
-    if sys.argv.__len__() > 1 and sys.argv[1] == 'create_pandaset_infos':
-        import yaml
-        from pathlib import Path
-        from easydict import EasyDict
-        dataset_cfg = EasyDict(yaml.safe_load(open(sys.argv[2])))
-        ROOT_DIR = (Path(__file__).resolve().parent / '../../../').resolve()
-        create_pandaset_infos(
-            dataset_cfg=dataset_cfg,
-            class_names=['Car', 'Pedestrian', 'Cyclist'],
-            data_path=ROOT_DIR / 'data' / 'pandaset',
-            save_path=ROOT_DIR / 'data' / 'pandaset'
-        )
+    import yaml
+    from pathlib import Path
+    from easydict import EasyDict
+    ####################################
+    ## USE the script in tools intestead of this one ###
+    ####################################
+
+    # Hardcoded paths (adjust if needed)
+    cfg_file = '/workspace/OpenPCDet/tools/cfgs/dataset_configs/pandaset_dataset.yaml'
+    data_path = '/workspace/Datasets/pandaset'
+    save_path = '/workspace/OpenPCDet/Datasets/pandasetInfos/'
+
+    # Load config and run info generation
+    with open(cfg_file, 'r') as f:
+        dataset_cfg = EasyDict(yaml.sa/fe_load(f))
+
+    create_pandaset_infos(
+        dataset_cfg=dataset_cfg,
+        class_names=['Car', 'Pedestrian', 'Cyclist'],  # consistent with your classes
+        data_path=data_path,
+        save_path=save_path
+    )
+
+    # if sys.argv.__len__() > 1 and sys.argv[1] == 'create_pandaset_infos':
+    #     import yaml
+    #     from pathlib import Path
+    #     from easydict import EasyDict
+    #     dataset_cfg = EasyDict(yaml.safe_load(open(sys.argv[2])))
+    #     ROOT_DIR = (Path(__file__).resolve().parent / '../../../').resolve()
+    #     create_pandaset_infos(
+    #         dataset_cfg=dataset_cfg,
+    #         class_names=['Car', 'Pedestrian', 'Cyclist'],
+    #         data_path=ROOT_DIR / 'data' / 'pandaset',
+    #         save_path=ROOT_DIR / 'data' / 'pandaset'
+    #     )
 
 
 

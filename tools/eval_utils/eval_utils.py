@@ -4,6 +4,8 @@ import time
 import numpy as np
 import torch
 import tqdm
+import itertools
+
 
 from pcdet.models import load_data_to_gpu
 from pcdet.utils import common_utils
@@ -42,6 +44,21 @@ def eval_one_epoch(cfg, args, model, dataloader, epoch_id, logger, dist_test=Fal
         infer_time_meter = common_utils.AverageMeter()
 
     logger.info('*************** EPOCH %s EVALUATION *****************' % epoch_id)
+    if getattr(args, 'eval_single', None):
+        from torch.utils.data import Subset, DataLoader
+        subset = Subset(dataloader.dataset, range(args.eval_single))
+        dataloader = DataLoader(
+            subset,
+            batch_size=dataloader.batch_size,
+            shuffle=False,
+            num_workers=dataloader.num_workers,
+            collate_fn=dataloader.collate_fn,
+            pin_memory=getattr(dataloader, 'pin_memory', False),
+            drop_last=getattr(dataloader, 'drop_last', False),
+            worker_init_fn=getattr(dataloader, 'worker_init_fn', None)
+        )
+        logger.info(f'Evaluating only first {args.eval_single} samples for fast development.')
+
     if dist_test:
         num_gpus = torch.cuda.device_count()
         local_rank = cfg.LOCAL_RANK % num_gpus
@@ -125,7 +142,8 @@ def eval_one_epoch(cfg, args, model, dataloader, epoch_id, logger, dist_test=Fal
     result_str, result_dict = dataset.evaluation(
         det_annos, class_names,
         eval_metric=cfg.MODEL.POST_PROCESSING.EVAL_METRIC,
-        output_path=final_output_dir
+        output_path=final_output_dir,
+        eval_range=True
     )
 
     logger.info(result_str)
